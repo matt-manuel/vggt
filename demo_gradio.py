@@ -5,8 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
 import cv2
 import torch
+from contextlib import nullcontext
 import numpy as np
 import gradio as gr
 import sys
@@ -15,6 +18,8 @@ from datetime import datetime
 import glob
 import gc
 import time
+import subprocess
+import re
 
 sys.path.append("vggt/")
 
@@ -24,7 +29,150 @@ from vggt.utils.load_fn import load_and_preprocess_images
 from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 from vggt.utils.geometry import unproject_depth_map_to_point_map
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+if torch.cuda.is_available():
+    device = "cuda"
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+elif torch.backends.mps.is_available():
+    device = "mps"
+    dtype = torch.float32
+else:
+    device = "cpu"
+    dtype = torch.float32
+
+
+# -------------------------------------------------------------------------
+# Resource guard helpers
+# -------------------------------------------------------------------------
+def _get_memory_gb():
+    """Return (available_gb, total_gb) for system RAM, or (None, None) on failure."""
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return vm.available / 1024**3, vm.total / 1024**3
+    except ImportError:
+        pass
+
+    if sys.platform == "darwin":
+        try:
+            vm_out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            sysctl_out = subprocess.run(
+                ["sysctl", "hw.memsize"], capture_output=True, text=True, timeout=5
+            ).stdout
+            page_size = int(re.search(r"page size of (\d+) bytes", vm_out).group(1))
+            free = int(re.search(r"Pages free:\s+([\d.]+)", vm_out).group(1).replace(".", ""))
+            inactive = int(re.search(r"Pages inactive:\s+([\d.]+)", vm_out).group(1).replace(".", ""))
+            total_bytes = int(sysctl_out.split(":")[1].strip())
+            available_gb = (free + inactive) * page_size / 1024**3
+            return available_gb, total_bytes / 1024**3
+        except Exception:
+            pass
+
+    try:
+        with open("/proc/meminfo") as f:
+            info = f.read()
+        avail = int(re.search(r"MemAvailable:\s+(\d+)", info).group(1)) * 1024
+        total = int(re.search(r"MemTotal:\s+(\d+)", info).group(1)) * 1024
+        return avail / 1024**3, total / 1024**3
+    except Exception:
+        pass
+
+    return None, None
+
+
+def check_system_resources(target_dir, target_size=518):
+    """
+    Returns (ok: bool, message: str). Blocks reconstruction when it would OOM.
+
+    With chunked attention now active on MPS the N² score matrix is gone.
+    The new bottleneck is frame-level attention:
+      S × [H, T_frame, T_frame] float32  where T_frame = (target_size/14)² + 5
+    Plus K/V for global attention:
+      2 × [H, S×T_frame, head_dim] float32
+    Total linear in S — much more permissive than before.
+    """
+    import math
+
+    image_dir = os.path.join(target_dir, "images")
+    image_files = sorted(glob.glob(os.path.join(image_dir, "*")))
+    n = len(image_files)
+    if n == 0:
+        return False, "No images found in the upload directory."
+
+    available_gb, total_gb = _get_memory_gb()
+
+    if device == "mps":
+        patches = (target_size // 14) ** 2
+        tokens_per_frame = patches + 5   # +1 camera +4 register
+        heads, head_dim = 16, 64
+
+        # Peak per-layer allocations after chunked attention:
+        # 1. Frame attention score: S × H × T × T  (T = tokens_per_frame)
+        frame_attn_bytes = n * heads * tokens_per_frame ** 2 * 4
+        # 2. Global K/V: 2 × H × (S×T) × head_dim
+        global_kv_bytes = 2 * heads * (n * tokens_per_frame) * head_dim * 4
+        # 3. Chunked score peak: H × chunk × (S×T)  (chunk=256)
+        chunk_score_bytes = heads * 256 * (n * tokens_per_frame) * 4
+        # 4. Constant headroom for model weights + layer outputs
+        headroom_bytes = 2.0 * 1024 ** 3
+
+        needed_bytes = max(frame_attn_bytes, chunk_score_bytes) + global_kv_bytes + headroom_bytes
+        needed_gb = needed_bytes / 1024 ** 3
+
+        avail_bytes = (available_gb * 1024 ** 3) if available_gb else None
+
+        if avail_bytes is not None and avail_bytes >= needed_bytes:
+            return True, ""
+
+        # Find safe limit
+        safe_n = n - 1
+        while safe_n >= 1:
+            fa = safe_n * heads * tokens_per_frame ** 2 * 4
+            gkv = 2 * heads * (safe_n * tokens_per_frame) * head_dim * 4
+            cs = heads * 256 * (safe_n * tokens_per_frame) * 4
+            if avail_bytes is None or (max(fa, cs) + gkv + headroom_bytes) <= avail_bytes:
+                break
+            safe_n -= 1
+
+        avail_str = f"{available_gb:.1f} GB of {total_gb:.1f} GB" if available_gb else "unknown"
+        msg = (
+            f"⛔ **Reconstruction blocked — not enough RAM for {n} images at {target_size} px.**\n\n"
+            f"**Available RAM:** {avail_str}  \n"
+            f"**Estimated need:** {needed_gb:.1f} GB  \n"
+            f"**Safe limit at {target_size} px:** {safe_n} image{'s' if safe_n != 1 else ''}  \n\n"
+            f"**Options:**\n"
+            f"- Upload fewer images\n"
+            f"- Lower the **Input Resolution** (e.g. 392 px needs ~{int(needed_gb * (392/target_size)**2 + 0.5):.1f} GB)\n"
+            f"- Raise **'Seconds per Frame'** to extract fewer frames from video"
+        )
+        return False, msg
+
+    return True, ""
+
+    # CPU fallback — heuristic (less critical; CPU OOM is recoverable)
+    if available_gb is None:
+        return (False, f"**Too many images ({n})** — unable to read RAM; limit to 30 or fewer.") if n > 30 else (True, "")
+
+    linear_gb = n * 0.25
+    quad_gb = max(0.0, (n - 8) ** 2) * 0.03
+    headroom_gb = 1.5
+    needed_gb = linear_gb + quad_gb + headroom_gb
+    if available_gb >= needed_gb:
+        return True, ""
+
+    safe_n = max(1, n - 1)
+    while safe_n > 1:
+        if safe_n * 0.25 + max(0.0, (safe_n - 8) ** 2) * 0.03 + headroom_gb <= available_gb:
+            break
+        safe_n -= 1
+
+    msg = (
+        f"⛔ **Reconstruction blocked — not enough RAM for {n} images.**\n\n"
+        f"**Available RAM:** {available_gb:.1f} GB of {total_gb:.1f} GB  \n"
+        f"**Estimated need:** {needed_gb:.1f} GB  \n"
+        f"**Safe limit:** ~{safe_n} images  \n\n"
+        f"**Fix:** Upload fewer images, or raise the **'Seconds per Frame'** slider."
+    )
+    return False, msg
 
 print("Initializing and loading VGGT model...")
 # model = VGGT.from_pretrained("facebook/VGGT-1B")  # another way to load the model
@@ -35,26 +183,17 @@ model.load_state_dict(torch.hub.load_state_dict_from_url(_URL))
 
 
 model.eval()
-model = model.to(device)
+model = model.to(device=device, dtype=dtype)
 
 
 # -------------------------------------------------------------------------
 # 1) Core model inference
 # -------------------------------------------------------------------------
-def run_model(target_dir, model) -> dict:
+def run_model(target_dir, model, target_size=518) -> dict:
     """
     Run the VGGT model on images in the 'target_dir/images' folder and return predictions.
     """
     print(f"Processing images from {target_dir}")
-
-    # Device check
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if not torch.cuda.is_available():
-        raise ValueError("CUDA is not available. Check your environment.")
-
-    # Move model to device
-    model = model.to(device)
-    model.eval()
 
     # Load and preprocess images
     image_names = glob.glob(os.path.join(target_dir, "images", "*"))
@@ -63,15 +202,18 @@ def run_model(target_dir, model) -> dict:
     if len(image_names) == 0:
         raise ValueError("No images found. Check your upload.")
 
-    images = load_and_preprocess_images(image_names).to(device)
+    images = load_and_preprocess_images(image_names, target_size=target_size).to(device=device, dtype=dtype)
     print(f"Preprocessed images shape: {images.shape}")
 
     # Run inference
     print("Running inference...")
-    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-
+    autocast_ctx = (
+        torch.amp.autocast(device_type=device, dtype=dtype)
+        if device == "cuda"
+        else nullcontext()
+    )
     with torch.no_grad():
-        with torch.cuda.amp.autocast(dtype=dtype):
+        with autocast_ctx:
             predictions = model(images)
 
     # Convert pose encoding to extrinsic and intrinsic matrices
@@ -93,21 +235,23 @@ def run_model(target_dir, model) -> dict:
     predictions["world_points_from_depth"] = world_points
 
     # Clean up
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
     return predictions
 
 
 # -------------------------------------------------------------------------
 # 2) Handle uploaded video/images --> produce target_dir + images
 # -------------------------------------------------------------------------
-def handle_uploads(input_video, input_images):
+def handle_uploads(input_video, input_images, seconds_per_frame=1.0):
     """
     Create a new 'target_dir' + 'images' subfolder, and place user-uploaded
     images or extracted frames from video into it. Return (target_dir, image_paths).
     """
     start_time = time.time()
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     # Create a unique folder name
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -142,7 +286,7 @@ def handle_uploads(input_video, input_images):
 
         vs = cv2.VideoCapture(video_path)
         fps = vs.get(cv2.CAP_PROP_FPS)
-        frame_interval = int(fps * 1)  # 1 frame/sec
+        frame_interval = max(1, int(fps * seconds_per_frame))
 
         count = 0
         video_frame_num = 0
@@ -168,7 +312,7 @@ def handle_uploads(input_video, input_images):
 # -------------------------------------------------------------------------
 # 3) Update gallery on upload
 # -------------------------------------------------------------------------
-def update_gallery_on_upload(input_video, input_images):
+def update_gallery_on_upload(input_video, input_images, seconds_per_frame=1.0, old_target_dir=None):
     """
     Whenever user uploads or changes files, immediately handle them
     and show in the gallery. Return (target_dir, image_paths).
@@ -176,7 +320,9 @@ def update_gallery_on_upload(input_video, input_images):
     """
     if not input_video and not input_images:
         return None, None, None, None
-    target_dir, image_paths = handle_uploads(input_video, input_images)
+    if old_target_dir and old_target_dir != "None" and os.path.isdir(old_target_dir):
+        shutil.rmtree(old_target_dir)
+    target_dir, image_paths = handle_uploads(input_video, input_images, seconds_per_frame)
     return None, target_dir, image_paths, "Upload complete. Click 'Reconstruct' to begin 3D processing."
 
 
@@ -192,6 +338,7 @@ def gradio_demo(
     show_cam=True,
     mask_sky=False,
     prediction_mode="Pointmap Regression",
+    target_size=518,
 ):
     """
     Perform reconstruction using the already-created target_dir/images.
@@ -199,9 +346,16 @@ def gradio_demo(
     if not os.path.isdir(target_dir) or target_dir == "None":
         return None, "No valid target directory found. Please upload first.", None, None
 
+    # Safety check: refuse to run if system resources are insufficient.
+    # On MPS (Apple Silicon) an OOM causes a hard system freeze, not a Python exception.
+    ok, resource_msg = check_system_resources(target_dir, target_size=target_size)
+    if not ok:
+        return None, resource_msg, None
+
     start_time = time.time()
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     # Prepare frame_filter dropdown
     target_dir_images = os.path.join(target_dir, "images")
@@ -210,8 +364,20 @@ def gradio_demo(
     frame_filter_choices = ["All"] + all_files
 
     print("Running run_model...")
-    with torch.no_grad():
-        predictions = run_model(target_dir, model)
+    try:
+        with torch.no_grad():
+            predictions = run_model(target_dir, model, target_size=target_size)
+    except RuntimeError as exc:
+        err = str(exc)
+        if "Invalid buffer size" in err or "out of memory" in err.lower():
+            n_images = len(glob.glob(os.path.join(target_dir_images, "*")))
+            return None, (
+                f"⛔ **Out of memory during inference ({n_images} images).**\n\n"
+                f"The attention layer tried to allocate a buffer too large for available memory. "
+                f"This is a Python error (not a crash) — but the fix is the same: use fewer images.\n\n"
+                f"On Apple Silicon, try {max(1, n_images - 2)} or fewer images."
+            ), None
+        raise
 
     # Save predictions
     prediction_save_path = os.path.join(target_dir, "predictions.npz")
@@ -244,7 +410,8 @@ def gradio_demo(
     # Cleanup
     del predictions
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     end_time = time.time()
     print(f"Total time: {end_time - start_time:.2f} seconds (including IO)")
@@ -349,9 +516,7 @@ theme.set(
     checkbox_label_text_color_selected="*button_primary_text_color",
 )
 
-with gr.Blocks(
-    theme=theme,
-    css="""
+css = """
     .custom-log * {
         font-style: italic;
         font-size: 22px !important;
@@ -362,7 +527,7 @@ with gr.Blocks(
         color: transparent !important;
         text-align: center !important;
     }
-    
+
     .example-log * {
         font-style: italic;
         font-size: 16px !important;
@@ -371,7 +536,7 @@ with gr.Blocks(
         background-clip: text;
         color: transparent !important;
     }
-    
+
     #my_radio .wrap {
         display: flex;
         flex-wrap: nowrap;
@@ -388,8 +553,9 @@ with gr.Blocks(
         padding: 10px 0;
         box-sizing: border-box;
     }
-    """,
-) as demo:
+    """
+
+with gr.Blocks() as demo:
     # Instead of gr.State, we use a hidden Textbox:
     is_example = gr.Textbox(label="is_example", visible=False, value="None")
     num_images = gr.Textbox(label="num_images", visible=False, value="None")
@@ -407,7 +573,7 @@ with gr.Blocks(
 
     <h3>Getting Started:</h3>
     <ol>
-        <li><strong>Upload Your Data:</strong> Use the "Upload Video" or "Upload Images" buttons on the left to provide your input. Videos will be automatically split into individual frames (one frame per second).</li>
+        <li><strong>Upload Your Data:</strong> Use the "Upload Video" or "Upload Images" buttons on the left to provide your input. Videos will be automatically split into frames using the "Seconds per Frame" slider (default: 1 frame/sec).</li>
         <li><strong>Preview:</strong> Your uploaded images will appear in the gallery on the left.</li>
         <li><strong>Reconstruct:</strong> Click the "Reconstruct" button to start the 3D reconstruction process.</li>
         <li><strong>Visualize:</strong> The 3D reconstruction will appear in the viewer on the right. You can rotate, pan, and zoom to explore the model, and download the GLB file. Note the visualization of 3D points may be slow for a large number of input images.</li>
@@ -437,12 +603,16 @@ with gr.Blocks(
         with gr.Column(scale=2):
             input_video = gr.Video(label="Upload Video", interactive=True)
             input_images = gr.File(file_count="multiple", label="Upload Images", interactive=True)
+            seconds_per_frame = gr.Slider(
+                minimum=0.2, maximum=5.0, value=1.0, step=0.1,
+                label="Seconds per Frame (video only)",
+                info="Higher = fewer frames extracted = less memory used",
+            )
 
             image_gallery = gr.Gallery(
                 label="Preview",
                 columns=4,
                 height="300px",
-                show_download_button=True,
                 object_fit="contain",
                 preview=True,
             )
@@ -469,6 +639,14 @@ with gr.Blocks(
                     value="Depthmap and Camera Branch",
                     scale=1,
                     elem_id="my_radio",
+                )
+
+            with gr.Row():
+                target_size_input = gr.Dropdown(
+                    choices=[518, 392, 280],
+                    value=518,
+                    label="Input Resolution (px)",
+                    info="Lower = fewer patch tokens = less memory. 518→392 saves ~65% RAM, 518→280 saves ~91%. All are multiples of the 14-px patch size.",
                 )
 
             with gr.Row():
@@ -559,6 +737,7 @@ with gr.Blocks(
             show_cam,
             mask_sky,
             prediction_mode,
+            target_size_input,
         ],
         outputs=[reconstruction_output, log_output, frame_filter],
     ).then(
@@ -679,13 +858,18 @@ with gr.Blocks(
     # -------------------------------------------------------------------------
     input_video.change(
         fn=update_gallery_on_upload,
-        inputs=[input_video, input_images],
+        inputs=[input_video, input_images, seconds_per_frame, target_dir_output],
         outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
     )
     input_images.change(
         fn=update_gallery_on_upload,
-        inputs=[input_video, input_images],
+        inputs=[input_video, input_images, seconds_per_frame, target_dir_output],
+        outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
+    )
+    seconds_per_frame.change(
+        fn=update_gallery_on_upload,
+        inputs=[input_video, input_images, seconds_per_frame, target_dir_output],
         outputs=[reconstruction_output, target_dir_output, image_gallery, log_output],
     )
 
-    demo.queue(max_size=20).launch(show_error=True, share=True)
+    demo.queue(max_size=20).launch(show_error=True, share=False, theme=theme, css=css)

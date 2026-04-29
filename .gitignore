@@ -147,3 +147,16 @@ skyseg.onnx
 # pixi environments
 .pixi
 *.egg-info
+
+venv311/**
+venv311/
+
+.DS_Store
+examples/fridge/**
+input_images*/**
+
+# Gradio runtime cache
+.gradio/
+
+# Claude Code local settings (may contain API keys or private config)
+.claude/settings.local.json

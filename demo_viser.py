@@ -5,10 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
 import glob
+import re
+import subprocess
+import sys
 import time
 import threading
 import argparse
+from contextlib import nullcontext
 from typing import List, Optional
 
 import numpy as np
@@ -23,6 +29,131 @@ try:
     import onnxruntime
 except ImportError:
     print("onnxruntime not found. Sky segmentation may not work.")
+
+if torch.cuda.is_available():
+    device = "cuda"
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+elif torch.backends.mps.is_available():
+    device = "mps"
+    dtype = torch.float32
+else:
+    device = "cpu"
+    dtype = torch.float32
+
+autocast_ctx = (
+    torch.amp.autocast(device_type=device, dtype=dtype) if device == "cuda" else nullcontext()
+)
+
+
+# -------------------------------------------------------------------------
+# Resource guard helpers  (shared with demo_gradio.py logic)
+# -------------------------------------------------------------------------
+def _get_memory_gb():
+    """Return (available_gb, total_gb) for system RAM, or (None, None) on failure."""
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return vm.available / 1024**3, vm.total / 1024**3
+    except ImportError:
+        pass
+
+    if sys.platform == "darwin":
+        try:
+            vm_out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            sysctl_out = subprocess.run(
+                ["sysctl", "hw.memsize"], capture_output=True, text=True, timeout=5
+            ).stdout
+            page_size = int(re.search(r"page size of (\d+) bytes", vm_out).group(1))
+            free = int(re.search(r"Pages free:\s+([\d.]+)", vm_out).group(1).replace(".", ""))
+            inactive = int(re.search(r"Pages inactive:\s+([\d.]+)", vm_out).group(1).replace(".", ""))
+            total_bytes = int(sysctl_out.split(":")[1].strip())
+            available_gb = (free + inactive) * page_size / 1024**3
+            return available_gb, total_bytes / 1024**3
+        except Exception:
+            pass
+
+    try:
+        with open("/proc/meminfo") as f:
+            info = f.read()
+        avail = int(re.search(r"MemAvailable:\s+(\d+)", info).group(1)) * 1024
+        total = int(re.search(r"MemTotal:\s+(\d+)", info).group(1)) * 1024
+        return avail / 1024**3, total / 1024**3
+    except Exception:
+        pass
+
+    return None, None
+
+
+def check_system_resources(image_folder):
+    """
+    Exits with a plain-English explanation if inference would OOM.
+
+    MPS path uses the exact attention-buffer formula:
+      [1, 16 heads, S×1374 tokens, S×1374 tokens] float32 per global layer
+      1374 = 1 camera + 4 register + 37² patches  (518 px / 14 px patch size)
+    MPS falls back to the math kernel (no Flash Attention), so this is one
+    contiguous allocation.  On CUDA, Flash Attention keeps it O(N).
+    """
+    import math
+
+    image_files = sorted(glob.glob(os.path.join(image_folder, "*")))
+    image_files = [f for f in image_files if os.path.isfile(f)]
+    n = len(image_files)
+    if n == 0:
+        sys.exit(f"No images found in {image_folder}")
+
+    available_gb, total_gb = _get_memory_gb()
+
+    if device == "mps":
+        _TOKENS_PER_FRAME = 1374
+        _HEADS = 16
+        if available_gb is not None:
+            max_buf_bytes = available_gb * 0.5 * 1024**3
+            max_safe = max(1, int(math.sqrt(max_buf_bytes / (_HEADS * 4)) / _TOKENS_PER_FRAME))
+        else:
+            max_safe = 5
+
+        if n > max_safe:
+            buf_gb = (_HEADS * (n * _TOKENS_PER_FRAME) ** 2 * 4) / 1024**3
+            avail_str = f"{available_gb:.1f} GB of {total_gb:.1f} GB" if available_gb else "unknown"
+            sys.exit(
+                f"\nABORTED — {n} images would crash on Apple Silicon.\n\n"
+                f"MPS does not support Flash Attention, so PyTorch materialises the full\n"
+                f"attention weight matrix as one allocation per global layer:\n\n"
+                f"  [1, {_HEADS} heads, {n}x1374 tokens, {n}x1374 tokens] float32 = {buf_gb:.1f} GB\n\n"
+                f"1374 tokens/frame = 1 camera + 4 register + 37^2 patches (518px / 14px patch).\n"
+                f"On CUDA, Flash Attention avoids this (O(N) memory).\n\n"
+                f"  Available RAM : {avail_str}\n"
+                f"  Safe limit    : {max_safe} image{'s' if max_safe != 1 else ''}\n\n"
+                f"Fix: pass fewer images via --image_folder.\n"
+            )
+        return
+
+    # CPU fallback — heuristic
+    if available_gb is None:
+        if n > 30:
+            sys.exit(f"Too many images ({n}): limit to 30 or fewer when RAM is unreadable.")
+        return
+
+    linear_gb = n * 0.25
+    quad_gb = max(0.0, (n - 8) ** 2) * 0.03
+    headroom_gb = 1.5
+    needed_gb = linear_gb + quad_gb + headroom_gb
+    if available_gb >= needed_gb:
+        return
+
+    safe_n = max(1, n - 1)
+    while safe_n > 1:
+        if safe_n * 0.25 + max(0.0, (safe_n - 8) ** 2) * 0.03 + headroom_gb <= available_gb:
+            break
+        safe_n -= 1
+
+    sys.exit(
+        f"\nABORTED — not enough RAM for {n} images.\n"
+        f"  Available : {available_gb:.1f} GB of {total_gb:.1f} GB\n"
+        f"  Need      : {needed_gb:.1f} GB\n"
+        f"  Safe limit: ~{safe_n} images\n"
+    )
 
 from visual_util import segment_sky, download_file_from_url
 from vggt.models.vggt import VGGT
@@ -319,51 +450,30 @@ parser.add_argument("--mask_sky", action="store_true", help="Apply sky segmentat
 
 
 def main():
-    """
-    Main function for the VGGT demo with viser for 3D visualization.
-
-    This function:
-    1. Loads the VGGT model
-    2. Processes input images from the specified folder
-    3. Runs inference to generate 3D points and camera poses
-    4. Optionally applies sky segmentation to filter out sky points
-    5. Visualizes the results using viser
-
-    Command-line arguments:
-    --image_folder: Path to folder containing input images
-    --use_point_map: Use point map instead of depth-based points
-    --background_mode: Run the viser server in background mode
-    --port: Port number for the viser server
-    --conf_threshold: Initial percentage of low-confidence points to filter out
-    --mask_sky: Apply sky segmentation to filter out sky points
-    """
     args = parser.parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Using device: {device}")
+    print(f"Using device: {device}, dtype: {dtype}")
+
+    # Refuse early if system resources are insufficient (hard-freeze risk on MPS).
+    check_system_resources(args.image_folder)
 
     print("Initializing and loading VGGT model...")
-    # model = VGGT.from_pretrained("facebook/VGGT-1B")
-
     model = VGGT()
     _URL = "https://huggingface.co/facebook/VGGT-1B/resolve/main/model.pt"
     model.load_state_dict(torch.hub.load_state_dict_from_url(_URL))
 
     model.eval()
-    model = model.to(device)
+    model = model.to(device=device, dtype=dtype)
 
-    # Use the provided image folder path
     print(f"Loading images from {args.image_folder}...")
-    image_names = glob.glob(os.path.join(args.image_folder, "*"))
+    image_names = sorted(glob.glob(os.path.join(args.image_folder, "*")))
     print(f"Found {len(image_names)} images")
 
-    images = load_and_preprocess_images(image_names).to(device)
+    images = load_and_preprocess_images(image_names).to(device=device, dtype=dtype)
     print(f"Preprocessed images shape: {images.shape}")
 
     print("Running inference...")
-    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-
     with torch.no_grad():
-        with torch.cuda.amp.autocast(dtype=dtype):
+        with autocast_ctx:
             predictions = model(images)
 
     print("Converting pose encoding to extrinsic and intrinsic matrices...")

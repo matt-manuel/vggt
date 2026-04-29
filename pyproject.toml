@@ -1,7 +1,9 @@
 [project]
 authors = [{name = "Jianyuan Wang", email = "jianyuan@robots.ox.ac.uk"}]
 dependencies = [
-    "numpy<2",
+    "torch>=2.6.0",
+    "torchvision>=0.21.0",
+    "numpy>=2.0.0",
     "Pillow",
     "huggingface_hub",
     "einops",
@@ -14,17 +16,22 @@ version = "0.0.1"
 
 [project.optional-dependencies]
 demo = [
-    "gradio==5.17.1",
-    "viser==0.2.23",
+    "gradio>=5.17.1",
+    "viser>=0.2.23",
     "tqdm",
     "hydra-core",
     "omegaconf",
-    "opencv-python",
     "scipy",
     "onnxruntime",
     "requests",
     "trimesh",
     "matplotlib",
+    "pydantic>=2.10.6",
+    "lightglue @ git+https://github.com/jytime/LightGlue.git",
+]
+colmap = [
+    "pycolmap>=3.12.0",
+    "pyceres>=2.4",
 ]
 
 # Using setuptools as the build backend

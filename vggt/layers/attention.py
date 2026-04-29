@@ -11,11 +11,38 @@ import logging
 import os
 import warnings
 
+import torch
 from torch import Tensor
 from torch import nn
 import torch.nn.functional as F
 
 XFORMERS_AVAILABLE = False
+
+# Chunk size for MPS attention (query-dimension slicing).
+# MPS uses the math kernel — it materialises the full [B, H, N, N] score
+# matrix, which hits ~19 GB at 13 frames.  Chunking keeps the peak at
+# [B, H, _MPS_ATTN_CHUNK, N], independent of total sequence length.
+_MPS_ATTN_CHUNK = 256
+
+
+def _chunked_sdpa(q: Tensor, k: Tensor, v: Tensor, dropout_p: float = 0.0) -> Tensor:
+    """
+    Chunked scaled dot-product attention for MPS.
+
+    Processes Q in slices of _MPS_ATTN_CHUNK tokens so peak allocation is
+    O(chunk × N) rather than O(N²).  Numerically identical to full SDPA.
+    """
+    B, H, N, D = q.shape
+    scale = D ** -0.5
+    out = torch.empty_like(q)
+    for start in range(0, N, _MPS_ATTN_CHUNK):
+        end = min(start + _MPS_ATTN_CHUNK, N)
+        scores = (q[:, :, start:end] * scale) @ k.transpose(-2, -1)  # [B, H, chunk, N]
+        scores = scores.softmax(dim=-1)
+        if dropout_p > 0.0:
+            scores = F.dropout(scores, p=dropout_p)
+        out[:, :, start:end] = scores @ v
+    return out
 
 
 class Attention(nn.Module):
@@ -58,7 +85,13 @@ class Attention(nn.Module):
             k = self.rope(k, pos)
 
         if self.fused_attn:
-            x = F.scaled_dot_product_attention(q, k, v, dropout_p=self.attn_drop.p if self.training else 0.0)
+            dropout_p = self.attn_drop.p if self.training else 0.0
+            if q.device.type == "mps":
+                # MPS falls back to the math kernel which allocates [B,H,N,N].
+                # Use chunked attention to keep peak memory at O(chunk × N).
+                x = _chunked_sdpa(q, k, v, dropout_p=dropout_p)
+            else:
+                x = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
         else:
             q = q * self.scale
             attn = q @ k.transpose(-2, -1)
