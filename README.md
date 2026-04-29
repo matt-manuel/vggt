@@ -38,6 +38,22 @@
 
 Visual Geometry Grounded Transformer (VGGT, CVPR 2025) is a feed-forward neural network that directly infers all key 3D attributes of a scene, including extrinsic and intrinsic camera parameters, point maps, depth maps, and 3D point tracks, **from one, a few, or hundreds of its views, within seconds**.
 
+## This Fork
+
+This repository (`matt-manuel/vggt`) is a personal fork of [facebookresearch/vggt](https://github.com/facebookresearch/vggt) with the following additions:
+
+- Apple Silicon (MPS) support throughout inference and demos
+- Package management migrated from `requirements.txt` to [uv](https://docs.astral.sh/uv/)
+- Gradio and Viser demo refinements
+
+To pull upstream changes from the original repository:
+
+```bash
+git remote add upstream git@github.com:facebookresearch/vggt.git
+git fetch upstream
+git merge upstream/main
+```
+
 ## Quick Start
 
 First, clone this repository to your local machine, then install with [uv](https://docs.astral.sh/uv/):
